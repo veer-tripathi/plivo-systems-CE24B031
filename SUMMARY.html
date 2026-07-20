@@ -1,0 +1,527 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="System-level design summary for CE24B031's low-latency UDP forward-error-correction implementation.">
+  <title>CE24B031 - Flaky Network Implementation Summary</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f3f5f8;
+      --surface: #ffffff;
+      --surface-alt: #eef3f8;
+      --ink: #152033;
+      --muted: #55647b;
+      --line: #d5dde8;
+      --primary: #155fa0;
+      --primary-soft: #e8f2fb;
+      --good: #08765c;
+      --good-soft: #e5f5ef;
+      --warn: #9a5d00;
+      --warn-soft: #fff3d8;
+      --bad: #b42335;
+      --bad-soft: #fdecef;
+      --code-bg: #101827;
+      --code-ink: #e9eef7;
+      --shadow: 0 8px 24px rgba(19, 34, 57, 0.06);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0e1623;
+        --surface: #151f2e;
+        --surface-alt: #1b293b;
+        --ink: #edf3fb;
+        --muted: #aebbd0;
+        --line: #314158;
+        --primary: #7dbcf0;
+        --primary-soft: #18334c;
+        --good: #65d4b2;
+        --good-soft: #17392f;
+        --warn: #f3c36b;
+        --warn-soft: #453617;
+        --bad: #ff8b9a;
+        --bad-soft: #48242b;
+        --code-bg: #080d16;
+        --code-ink: #e9eef7;
+        --shadow: none;
+      }
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font: 15.5px/1.58 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    main {
+      width: min(1100px, calc(100% - 32px));
+      margin: 28px auto 60px;
+    }
+    header, section {
+      margin-bottom: 16px;
+      padding: 24px;
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      background: var(--surface);
+      box-shadow: var(--shadow);
+    }
+    h1, h2, h3 { line-height: 1.22; }
+    h1 { margin: 4px 0 8px; font-size: clamp(2rem, 5vw, 3rem); }
+    h2 { margin: 0 0 16px; font-size: 1.38rem; color: var(--primary); }
+    h3 { margin: 0 0 8px; font-size: 1rem; }
+    p { margin: 8px 0 12px; }
+    a { color: var(--primary); }
+    code, pre { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+    code {
+      padding: 0.08rem 0.3rem;
+      border-radius: 4px;
+      background: var(--surface-alt);
+    }
+    pre {
+      margin: 12px 0;
+      padding: 15px 17px;
+      overflow-x: auto;
+      border-radius: 10px;
+      background: var(--code-bg);
+      color: var(--code-ink);
+      line-height: 1.5;
+    }
+    .eyebrow {
+      margin: 0;
+      color: var(--primary);
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+    .subtitle { max-width: 780px; margin: 0; color: var(--muted); }
+    .badges, .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 18px;
+    }
+    .badge {
+      padding: 5px 10px;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      background: var(--surface-alt);
+      font-size: 0.88rem;
+    }
+    .badge.good { border-color: var(--good); background: var(--good-soft); }
+    .grid-2, .grid-3 {
+      display: grid;
+      gap: 14px;
+    }
+    .grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .card {
+      padding: 16px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--surface-alt);
+    }
+    .metric strong {
+      display: block;
+      margin-bottom: 2px;
+      color: var(--good);
+      font-size: 1.65rem;
+      line-height: 1.2;
+    }
+    .muted, small { color: var(--muted); }
+    .architecture {
+      display: grid;
+      grid-template-columns: 1.2fr 34px 1.2fr 34px 1.2fr 34px 1.2fr 34px 1.2fr;
+      align-items: stretch;
+      gap: 5px;
+    }
+    .node {
+      min-width: 0;
+      padding: 14px 10px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--surface-alt);
+      text-align: center;
+    }
+    .node strong { display: block; color: var(--primary); }
+    .arrow {
+      align-self: center;
+      color: var(--primary);
+      text-align: center;
+      font-size: 1.35rem;
+    }
+    .port { display: block; color: var(--muted); font-size: 0.78rem; }
+    .timeline {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 0;
+      counter-reset: stage;
+    }
+    .stage {
+      position: relative;
+      padding: 14px;
+      border-top: 3px solid var(--primary);
+      background: var(--primary-soft);
+    }
+    .stage + .stage { border-left: 1px solid var(--line); }
+    .stage strong { display: block; margin-bottom: 3px; }
+    .stage span { color: var(--muted); font-size: 0.88rem; }
+    .table-wrap { overflow-x: auto; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.94rem;
+    }
+    th, td {
+      padding: 9px 10px;
+      border-bottom: 1px solid var(--line);
+      text-align: left;
+      vertical-align: top;
+    }
+    th { color: var(--muted); font-weight: 650; }
+    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .status {
+      display: inline-block;
+      min-width: 64px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      text-align: center;
+      font-size: 0.78rem;
+      font-weight: 700;
+    }
+    .status.valid { color: var(--good); background: var(--good-soft); }
+    .status.invalid { color: var(--bad); background: var(--bad-soft); }
+    ol, ul { margin: 8px 0; padding-left: 22px; }
+    li + li { margin-top: 6px; }
+    .chart {
+      margin: 10px 0 2px;
+      padding: 4px 0;
+    }
+    .chart-row {
+      display: grid;
+      grid-template-columns: minmax(138px, 1fr) minmax(220px, 4fr) 58px;
+      gap: 10px;
+      align-items: center;
+      margin: 9px 0;
+    }
+    .track {
+      position: relative;
+      height: 20px;
+      overflow: hidden;
+      border-radius: 4px;
+      background:
+        linear-gradient(to right,
+          transparent calc(41.666% - 1px),
+          var(--warn) calc(41.666% - 1px),
+          var(--warn) calc(41.666% + 1px),
+          transparent calc(41.666% + 1px)),
+        var(--surface-alt);
+    }
+    .bar {
+      height: 100%;
+      min-width: 2px;
+      border-radius: 4px;
+      background: var(--good);
+    }
+    .bar.borderline { background: var(--warn); }
+    .bar.invalid { background: var(--bad); }
+    .chart-value { text-align: right; font-variant-numeric: tabular-nums; }
+    .swatch {
+      width: 12px;
+      height: 12px;
+      border-radius: 3px;
+      display: inline-block;
+      vertical-align: -1px;
+      margin-right: 5px;
+    }
+    .swatch.good { background: var(--good); }
+    .swatch.warn { background: var(--warn); }
+    .swatch.bad { background: var(--bad); }
+    .callout {
+      padding: 13px 15px;
+      border-left: 4px solid var(--primary);
+      background: var(--primary-soft);
+    }
+    .callout.warn {
+      border-color: var(--warn);
+      background: var(--warn-soft);
+    }
+    footer {
+      padding: 10px 4px;
+      color: var(--muted);
+      text-align: center;
+      font-size: 0.86rem;
+    }
+    @media (max-width: 840px) {
+      .architecture {
+        grid-template-columns: 1fr;
+      }
+      .arrow { transform: rotate(90deg); }
+      .timeline { grid-template-columns: 1fr 1fr; gap: 1px; }
+      .stage + .stage { border-left: 0; }
+    }
+    @media (max-width: 650px) {
+      main { width: min(100% - 20px, 1100px); margin-top: 10px; }
+      header, section { padding: 18px; border-radius: 10px; }
+      .grid-2, .grid-3, .timeline { grid-template-columns: 1fr; }
+      .chart-row {
+        grid-template-columns: 112px minmax(120px, 1fr) 48px;
+        gap: 6px;
+        font-size: 0.82rem;
+      }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <p class="eyebrow">Systems assignment · CE24B031</p>
+    <h1>The Flaky Network</h1>
+    <p class="subtitle">A low-latency, packet-driven UDP media path using a systematic two-data/two-parity erasure code over GF(256). The selected configuration stays below both grading limits while preserving a 90 ms playout target on the supplied moderate profile.</p>
+    <div class="badges" aria-label="Selected configuration">
+      <span class="badge good">Selected: Pair FEC v2</span>
+      <span class="badge">90 ms grading delay</span>
+      <span class="badge">1.982475× overhead</span>
+      <span class="badge">No feedback traffic</span>
+      <span class="badge">C11 standard library only</span>
+    </div>
+  </header>
+
+  <section>
+    <h2>1. Problem and selected answer</h2>
+    <div class="grid-2">
+      <div>
+        <h3>Constraints</h3>
+        <ul>
+          <li>A 160-byte frame appears every 20 ms and cannot be sent early.</li>
+          <li>The relay may drop, delay, reorder, or duplicate UDP packets.</li>
+          <li>A frame is useful only if it is correct and reaches the player before its fixed deadline.</li>
+          <li>A valid run needs at most 1% misses and at most 2.0× relay bandwidth.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Answer</h3>
+        <ul>
+          <li>Send every source frame immediately as a systematic symbol.</li>
+          <li>Form FEC groups of two frames, limiting parity-formation delay to 20 ms.</li>
+          <li>Send one parity for every pair and an independent second parity for 11 of every 12 pairs.</li>
+          <li>Recover missing frames at the receiver without a request/response round trip.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>2. End-to-end architecture</h2>
+    <div class="architecture" role="img" aria-label="Harness source sends UDP frames on port 47010 to the sender. The sender sends protected packets through relay ingress 47001. The relay delivers survivors on 47002 to the receiver, which sends restored frames on 47020 to the harness player.">
+      <div class="node"><strong>Harness source</strong>seq + 160-byte frame<span class="port">UDP → 47010</span></div>
+      <div class="arrow" aria-hidden="true">→</div>
+      <div class="node"><strong>Sender</strong>systematic data + parity<span class="port">47010 → 47001</span></div>
+      <div class="arrow" aria-hidden="true">→</div>
+      <div class="node"><strong>Relay</strong>loss · jitter · reorder · duplicate<span class="port">47001 → 47002</span></div>
+      <div class="arrow" aria-hidden="true">→</div>
+      <div class="node"><strong>Receiver</strong>deduplicate · solve · restore<span class="port">47002 → 47020</span></div>
+      <div class="arrow" aria-hidden="true">→</div>
+      <div class="node"><strong>Harness player</strong>payload + deadline check<span class="port">UDP 47020</span></div>
+    </div>
+    <p class="muted">Feedback ports 47003/47004 are intentionally unused: FEC avoids the latency and loss exposure of NACK and retransmission traffic.</p>
+  </section>
+
+  <section>
+    <h2>3. Timing at system level</h2>
+    <div class="timeline" role="img" aria-label="A pair begins when D0 arrives, completes 20 milliseconds later with D1, emits both parity symbols immediately, and is recovered on packet arrival before the player deadline.">
+      <div class="stage"><strong>D0 arrives</strong><span>Transmit D0 immediately; retain 160 bytes.</span></div>
+      <div class="stage"><strong>D1 arrives +20 ms</strong><span>Transmit D1; the pair is now complete.</span></div>
+      <div class="stage"><strong>P0 then P1</strong><span>Compute byte-wise and send immediately; P1 is skipped for 1/12 pairs.</span></div>
+      <div class="stage"><strong>Before +90 ms deadline</strong><span>Any two independent symbols reconstruct a protected pair.</span></div>
+    </div>
+    <div class="callout">
+      Both processes are intentionally single-threaded and packet-driven. Blocking <code>recvfrom</code> is safe here because the sender has no autonomous timer work, the receiver delivers as soon as packets arrive, and the harness player—not the receiver—owns the 20 ms playout clock. A timer-multiplexed event loop would be required only if playout scheduling or independent retransmission timers moved into these processes.
+    </div>
+  </section>
+
+  <section>
+    <h2>4. Encoding and recovery</h2>
+    <p>For each pair of 160-byte vectors <code>D0</code> and <code>D1</code>, operations are byte-wise in GF(256), using primitive polynomial <code>0x11d</code>:</p>
+    <pre>D0 = [1, 0]             P0 = D0 XOR D1       = [1, 1]
+D1 = [0, 1]             P1 = D0 XOR 2·D1     = [1, 2]</pre>
+    <div class="grid-2">
+      <div class="card">
+        <h3>Protected pair: 11/12 groups</h3>
+        <p>Packets are <code>D0, D1, P0, P1</code>. Every two coefficient rows are independent, so any two surviving symbols recover both frames. This tolerates any two erasures in that pair.</p>
+      </div>
+      <div class="card">
+        <h3>Budget pair: 1/12 groups</h3>
+        <p>Packets are <code>D0, D1, P0</code>. Any one erasure is recoverable. Omitting P1 at a mixed position in every 12-group block is what keeps relay traffic below 2×.</p>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>5. Compact relay wire format</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Offset</th><th>Size</th><th>Field</th><th>Interpretation</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>0</td><td>2 bytes</td><td>Big-endian token</td><td>Upper 14 bits: group ID; lower 2 bits: D0, D1, P0, or P1.</td></tr>
+          <tr><td>2</td><td>160 bytes</td><td>Symbol</td><td>Original frame data or an FEC parity vector.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>Every relay packet is exactly 162 bytes. The receiver reconstructs the harness sequence as <code>group_id × 2 + data_index</code>. Fourteen group bits cover 32,768 frames—over ten minutes of this 50-frame/s stream, far beyond a grading run.</p>
+  </section>
+
+  <section>
+    <h2>6. Sender and receiver execution</h2>
+    <div class="grid-2">
+      <div class="card">
+        <h3>Sender</h3>
+        <ol>
+          <li>Bind UDP port 47010 and parse the 4-byte sequence number in network order.</li>
+          <li>Map <code>seq</code> to <code>group = seq/2</code> and <code>index = seq%2</code>.</li>
+          <li>Forward the systematic symbol immediately to relay port 47001.</li>
+          <li>After D1, compute P0 and P1 in one 160-byte loop.</li>
+          <li>Send P0 and, when the deterministic 11/12 schedule permits, P1 immediately.</li>
+          <li>Duplicate a lone final D0 if a nonstandard run ends on an incomplete pair.</li>
+        </ol>
+      </div>
+      <div class="card">
+        <h3>Receiver</h3>
+        <ol>
+          <li>Bind UDP port 47002; reject packets whose length or symbol ID is invalid.</li>
+          <li>Index a bounded 256-entry group ring by <code>group_id % 256</code>.</li>
+          <li>Ignore duplicates and prevent a very late old group from overwriting a newer slot.</li>
+          <li>Deliver systematic data immediately to player port 47020.</li>
+          <li>When two symbols exist, perform Gauss-Jordan elimination over GF(256).</li>
+          <li>Deliver reconstructed frames once; later duplicates are harmless.</li>
+        </ol>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>7. Bandwidth proof</h2>
+    <div class="grid-3">
+      <div class="card metric"><strong>1500</strong>source packets</div>
+      <div class="card metric"><strong>750</strong>P0 packets</div>
+      <div class="card metric"><strong>687</strong>P1 packets</div>
+    </div>
+    <pre>relay bytes = (1500 + 750 + 687) packets × 162 bytes
+            = 475,794 bytes
+raw bytes   = 1500 frames × 160 bytes = 240,000 bytes
+overhead    = 475,794 / 240,000 = 1.982475×  ≤  2.0×</pre>
+    <p>Group zero is under-protected, then exactly one P1 is omitted from each following 12-group block. That initial reserve also keeps incomplete prefixes inside the cap. The design sends zero feedback bytes.</p>
+  </section>
+
+  <section>
+    <h2>8. Measured performance</h2>
+    <div class="chart" role="img" aria-label="Deadline miss rates: Profile A at 50 milliseconds 0.47 percent; Profile B seed 1 at 90 milliseconds 0.27 percent; Profile B seed 2 at 90 milliseconds 0.40 percent; Profile B seed 2 at 85 milliseconds 1.00 percent; and Profile B seed 1 at 80 milliseconds 2.40 percent. The validity limit is 1 percent.">
+      <div class="chart-row"><span>A · 50 ms</span><div class="track"><div class="bar" style="width:19.58%"></div></div><span class="chart-value">0.47%</span></div>
+      <div class="chart-row"><span>B1 · 90 ms</span><div class="track"><div class="bar" style="width:11.25%"></div></div><span class="chart-value">0.27%</span></div>
+      <div class="chart-row"><span>B2 · 90 ms</span><div class="track"><div class="bar" style="width:16.67%"></div></div><span class="chart-value">0.40%</span></div>
+      <div class="chart-row"><span>B2 · 85 ms</span><div class="track"><div class="bar borderline" style="width:41.67%"></div></div><span class="chart-value">1.00%</span></div>
+      <div class="chart-row"><span>B1 · 80 ms</span><div class="track"><div class="bar invalid" style="width:100%"></div></div><span class="chart-value">2.40%</span></div>
+    </div>
+    <div class="legend" aria-hidden="true">
+      <span><i class="swatch good"></i>valid margin</span>
+      <span><i class="swatch warn"></i>1% boundary</span>
+      <span><i class="swatch bad"></i>invalid</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Implementation</th><th>Profile</th><th class="num">Seed</th><th class="num">Duration</th><th class="num">Delay</th><th class="num">Misses</th><th class="num">Rate</th><th>Verdict</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Pair v2 · immediate</td><td>A</td><td class="num">1</td><td class="num">30 s</td><td class="num">50 ms</td><td class="num">7/1500</td><td class="num">0.47%</td><td><span class="status valid">VALID</span></td></tr>
+          <tr><td>Pair v2 · immediate</td><td>B</td><td class="num">1</td><td class="num">30 s</td><td class="num">90 ms</td><td class="num">4/1500</td><td class="num">0.27%</td><td><span class="status valid">VALID</span></td></tr>
+          <tr><td>Pair v2 · immediate</td><td>B</td><td class="num">2</td><td class="num">30 s</td><td class="num">90 ms</td><td class="num">6/1500</td><td class="num">0.40%</td><td><span class="status valid">VALID</span></td></tr>
+          <tr><td>Pair v2 · immediate</td><td>B</td><td class="num">2</td><td class="num">30 s</td><td class="num">85 ms</td><td class="num">15/1500</td><td class="num">1.00%</td><td><span class="status valid">VALID</span></td></tr>
+          <tr><td>Pair v2 · immediate</td><td>B</td><td class="num">1</td><td class="num">10 s</td><td class="num">80 ms</td><td class="num">12/500</td><td class="num">2.40%</td><td><span class="status invalid">INVALID</span></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="muted">Invalid rows are retained as experimental evidence: they identify the delay boundary and do not describe the selected 90 ms configuration. The complete history, including rejected 3+2 and delayed/hybrid variants, is in <a href="RUNLOG.md">RUNLOG.md</a>.</p>
+  </section>
+
+  <section>
+    <h2>9. Why this variant was selected</h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Candidate</th><th>Benefit</th><th>Measured problem</th><th>Decision</th></tr></thead>
+        <tbody>
+          <tr><td>3 data + 2 parity</td><td>Only 1.73× bandwidth</td><td>40 ms formation delay; full B run was invalid at 100 ms.</td><td>Rejected</td></tr>
+          <tr><td>Pair v1</td><td>20 ms formation delay</td><td>Six-byte header left less useful redundancy under the 2× cap.</td><td>Rejected</td></tr>
+          <tr><td>Pair v2 + delayed P1</td><td>Separates parity packets in relay order</td><td>Needed 100 ms for comfortable full-run validity.</td><td>Benchmark option</td></tr>
+          <tr><td><strong>Pair v2 + immediate P1</strong></td><td>Maximum recovery time; 1.98× bandwidth</td><td>More exposed to a burst covering back-to-back parity packets.</td><td><strong>Selected</strong></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>Although 85 ms technically passed, one full B seed landed exactly at the 1% cap. The recommended <strong>90 ms</strong> adds a 5 ms safety margin while remaining 10 ms lower than the reliable delayed-P1 setting.</p>
+  </section>
+
+  <section>
+    <h2>10. Build, run, and verify</h2>
+    <div class="grid-2">
+      <div>
+        <h3>Linux / WSL commands</h3>
+        <pre>make clean && make
+python3 run.py \
+  --profile profiles/B.json \
+  --delay_ms 90 \
+  --duration 30 \
+  --seed 1</pre>
+      </div>
+      <div>
+        <h3>Expected checks</h3>
+        <ol>
+          <li><code>make</code> creates executable files <code>./sender</code> and <code>./receiver</code>.</li>
+          <li>The scorer prints <code>VALID</code>.</li>
+          <li>Miss rate is no greater than <code>1.00%</code>.</li>
+          <li>Overhead is no greater than <code>2.00x</code> (expected <code>1.98x</code>).</li>
+          <li>Repeat with several seeds because the relay is stochastic.</li>
+        </ol>
+      </div>
+    </div>
+    <p class="muted">The grading recommendation and concise design statement are in <a href="NOTES.md">NOTES.md</a>. Harness scripts and practice profiles are supplied by the evaluator and are not part of the authored deliverables.</p>
+  </section>
+
+  <section>
+    <h2>11. Limits and failure modes</h2>
+    <div class="grid-2">
+      <div class="callout warn">
+        <h3>Burst loss</h3>
+        A protected pair is lost when fewer than two of its four symbols survive; the 1/12 budget pair fails after two erasures. A synthetic burst profile produced 1.20% for one tested seed even at 120 ms.
+      </div>
+      <div class="callout warn">
+        <h3>Late arrival</h3>
+        FEC corrects erasures, not time. A correct symbol that arrives after the player deadline is still a miss, so delay spikes beyond the chosen playout buffer remain unrecoverable.
+      </div>
+    </div>
+    <p>Additional robustness would require a larger delay, more interleaving, or retransmission feedback. Each costs either latency, deadline margin, or bandwidth; stronger FEC cannot be added without violating the strict 2× limit.</p>
+  </section>
+
+  <section>
+    <h2>12. Deliverable map</h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>File</th><th>Purpose</th></tr></thead>
+        <tbody>
+          <tr><td><code>sender.c</code></td><td>Self-contained sender, socket compatibility, wire encoding, GF(256) parity, and the 11/12 schedule.</td></tr>
+          <tr><td><code>receiver.c</code></td><td>Self-contained receiver, socket compatibility, group ring, GF(256) elimination, and player delivery.</td></tr>
+          <tr><td><code>Makefile</code></td><td>Builds <code>./sender</code> and <code>./receiver</code> with optimization and warnings enabled.</td></tr>
+          <tr><td><code>RUNLOG.md</code></td><td>Graded experiment history, including valid and invalid candidates.</td></tr>
+          <tr><td><code>NOTES.md</code></td><td>Ten-sentence design summary, grading delay, and break conditions.</td></tr>
+          <tr><td><code>SUMMARY.html</code></td><td>This system-level architecture and implementation explanation.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer>Prepared for roll number CE24B031 · Selected configuration: Pair FEC v2, immediate P1, 90 ms</footer>
+</main>
+</body>
+</html>
